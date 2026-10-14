@@ -345,6 +345,25 @@ class PuffeRL:
         anneal_beta = b0 + (1 - b0)*a*self.epoch/self.total_epochs
         self.ratio[:] = 1
 
+        # catanrl-v2 patch: a policy whose rows do not all act (waiting seats,
+        # bots, padding: one legal no-op) defines acting_mask(observations) ->
+        # bool [segments, horizon]. Then only acting steps weigh in the
+        # prioritized sampling, the advantage normalization and the means of
+        # the policy loss, entropy, KL and clip fraction, and segments that
+        # never act are not sampled.
+        acting_mask_fn = getattr(self.uncompiled_policy, 'acting_mask', None)
+        acting = None
+        if acting_mask_fn is not None:
+            acting = acting_mask_fn(self.observations).float()
+            eligible = acting.amax(axis=1)
+            n_eligible = int(eligible.sum())
+            replace = n_eligible < self.minibatch_segments
+
+        def masked_mean(x, mask):
+            if mask is None:
+                return x.mean()
+            return (x*mask).sum()/mask.sum().clamp_min(1)
+
         for mb in range(self.total_minibatches):
             profile('train_misc', epoch)
             self.amp_context.__enter__()
@@ -356,11 +375,19 @@ class PuffeRL:
                 config['gae_lambda'], config['vtrace_rho_clip'], config['vtrace_c_clip'])
 
             # Prioritize experience by advantage magnitude
-            adv = advantages.abs().sum(axis=1)
-            prio_weights = torch.nan_to_num(adv**a, 0, 0, 0)
-            prio_probs = (prio_weights + 1e-6)/(prio_weights.sum() + 1e-6)
-            idx = torch.multinomial(prio_probs, self.minibatch_segments)
-            mb_prio = (self.segments*prio_probs[idx, None])**-anneal_beta
+            if acting is None:
+                adv = advantages.abs().sum(axis=1)
+                prio_weights = torch.nan_to_num(adv**a, 0, 0, 0)
+                prio_probs = (prio_weights + 1e-6)/(prio_weights.sum() + 1e-6)
+                idx = torch.multinomial(prio_probs, self.minibatch_segments)
+                mb_prio = (self.segments*prio_probs[idx, None])**-anneal_beta
+            else:
+                adv = (advantages.abs()*acting).sum(axis=1)
+                prio_weights = (torch.nan_to_num(adv**a, 0, 0, 0) + 1e-6)*eligible
+                prio_probs = prio_weights/prio_weights.sum()
+                idx = torch.multinomial(prio_probs, self.minibatch_segments, replacement=replace)
+                mb_prio = (n_eligible*prio_probs[idx, None])**-anneal_beta
+            mb_acting = None if acting is None else acting[idx]
 
             profile('train_copy', epoch)
             mb_obs = self.observations[idx]
@@ -394,9 +421,9 @@ class PuffeRL:
             self.ratio[idx] = ratio.detach()
 
             with torch.no_grad():
-                old_approx_kl = (-logratio).mean()
-                approx_kl = ((ratio - 1) - logratio).mean()
-                clipfrac = ((ratio - 1.0).abs() > config['clip_coef']).float().mean()
+                old_approx_kl = masked_mean(-logratio, mb_acting)
+                approx_kl = masked_mean((ratio - 1) - logratio, mb_acting)
+                clipfrac = masked_mean(((ratio - 1.0).abs() > config['clip_coef']).float(), mb_acting)
 
             # NOTE: Commenting this out since adv is replaced below
             # adv = advantages[idx]
@@ -406,12 +433,17 @@ class PuffeRL:
 
             # Weight advantages by priority and normalize
             adv = mb_advantages
-            adv = mb_prio * (adv - adv.mean()) / (adv.std() + 1e-8)
+            if mb_acting is None:
+                adv = mb_prio * (adv - adv.mean()) / (adv.std() + 1e-8)
+            else:
+                adv_mean = masked_mean(adv, mb_acting)
+                adv_var = ((adv - adv_mean)**2*mb_acting).sum()/(mb_acting.sum() - 1).clamp_min(1)
+                adv = mb_prio * (adv - adv_mean) / (adv_var.sqrt() + 1e-8)
 
             # Losses
             pg_loss1 = -adv * ratio
             pg_loss2 = -adv * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
-            pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+            pg_loss = masked_mean(torch.max(pg_loss1, pg_loss2), mb_acting)
 
             # catan-puffer patch: a policy whose training forward returns
             # value-head outputs other than a scalar (e.g. win/draw/loss
@@ -431,7 +463,7 @@ class PuffeRL:
                 v_loss_clipped = (v_clipped - mb_returns) ** 2
                 v_loss = 0.5*torch.max(v_loss_unclipped, v_loss_clipped).mean()
 
-            entropy_loss = entropy.mean()
+            entropy_loss = masked_mean(entropy.view(mb_logprobs.shape), mb_acting)
 
             loss = pg_loss + config['vf_coef']*v_loss - config['ent_coef']*entropy_loss
             self.amp_context.__enter__() # TODO: AMP needs some debugging
@@ -447,7 +479,7 @@ class PuffeRL:
             losses['old_approx_kl'] += old_approx_kl.item() / self.total_minibatches
             losses['approx_kl'] += approx_kl.item() / self.total_minibatches
             losses['clipfrac'] += clipfrac.item() / self.total_minibatches
-            losses['importance'] += ratio.mean().item() / self.total_minibatches
+            losses['importance'] += masked_mean(ratio, mb_acting).item() / self.total_minibatches
 
             # Learn on accumulated minibatches
             profile('learn', epoch)
