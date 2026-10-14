@@ -413,11 +413,19 @@ class PuffeRL:
             pg_loss2 = -adv * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
             pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
-            newvalue = newvalue.view(mb_returns.shape)
-            v_clipped = mb_values + torch.clamp(newvalue - mb_values, -vf_clip, vf_clip)
-            v_loss_unclipped = (newvalue - mb_returns) ** 2
-            v_loss_clipped = (v_clipped - mb_returns) ** 2
-            v_loss = 0.5*torch.max(v_loss_unclipped, v_loss_clipped).mean()
+            # catan-puffer patch: a policy whose training forward returns
+            # value-head outputs other than a scalar (e.g. win/draw/loss
+            # logits) defines value_loss(outputs, returns) -> (value, loss).
+            value_loss_fn = getattr(self.uncompiled_policy, 'value_loss', None)
+            if value_loss_fn is not None:
+                newvalue, v_loss = value_loss_fn(newvalue, mb_returns.reshape(-1))
+                newvalue = newvalue.view(mb_returns.shape)
+            else:
+                newvalue = newvalue.view(mb_returns.shape)
+                v_clipped = mb_values + torch.clamp(newvalue - mb_values, -vf_clip, vf_clip)
+                v_loss_unclipped = (newvalue - mb_returns) ** 2
+                v_loss_clipped = (v_clipped - mb_returns) ** 2
+                v_loss = 0.5*torch.max(v_loss_unclipped, v_loss_clipped).mean()
 
             entropy_loss = entropy.mean()
 

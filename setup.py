@@ -188,6 +188,7 @@ extension_kwargs = dict(
 
 # Find C extensions
 c_extensions = []
+c_extension_paths = []  # catan-puffer patch: NO_OCEAN=1 left this undefined
 if not NO_OCEAN:
     c_extension_paths = glob.glob('pufferlib/ocean/**/binding.c', recursive=True)
     c_extensions = [
