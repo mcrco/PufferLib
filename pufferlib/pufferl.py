@@ -415,10 +415,14 @@ class PuffeRL:
 
             # catan-puffer patch: a policy whose training forward returns
             # value-head outputs other than a scalar (e.g. win/draw/loss
-            # logits) defines value_loss(outputs, returns) -> (value, loss).
+            # logits) defines value_loss(outputs, returns, **batch) ->
+            # (value, loss). batch: the minibatch's segment indices (idx) and
+            # the full values and advantages buffers, for targets that come
+            # from other segments (e.g. other seats of the same game).
             value_loss_fn = getattr(self.uncompiled_policy, 'value_loss', None)
             if value_loss_fn is not None:
-                newvalue, v_loss = value_loss_fn(newvalue, mb_returns.reshape(-1))
+                newvalue, v_loss = value_loss_fn(newvalue, mb_returns.reshape(-1),
+                    idx=idx, values=self.values, advantages=advantages)
                 newvalue = newvalue.view(mb_returns.shape)
             else:
                 newvalue = newvalue.view(mb_returns.shape)
