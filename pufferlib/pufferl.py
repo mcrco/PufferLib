@@ -364,6 +364,19 @@ class PuffeRL:
                 return x.mean()
             return (x*mask).sum()/mask.sum().clamp_min(1)
 
+        # catanrl-v2 patch: the critic's targets. 'vtrace' (PufferLib's) is the
+        # policy's V-trace returns. 'lambda' is plain GAE lambda-returns from the
+        # same stored values (every ratio 1) at the discount critic_gamma (null:
+        # gamma): with one row per seat, each row's V-trace ratios correlate with
+        # its own advantages, so every seat's target values the game as if that
+        # seat alone played the improved policy. The policy's advantages and the
+        # prioritization stay V-trace's either way.
+        critic_targets = config.get('critic_targets', 'vtrace')
+        if critic_targets not in ('vtrace', 'lambda'):
+            raise pufferlib.APIUsageError(f'Invalid critic_targets: {critic_targets}: use vtrace or lambda')
+        critic_gamma = config.get('critic_gamma')
+        critic_gamma = config['gamma'] if critic_gamma is None else float(critic_gamma)
+
         for mb in range(self.total_minibatches):
             profile('train_misc', epoch)
             self.amp_context.__enter__()
@@ -373,6 +386,11 @@ class PuffeRL:
             advantages = compute_puff_advantage(self.values, self.rewards,
                 self.terminals, self.ratio, advantages, config['gamma'],
                 config['gae_lambda'], config['vtrace_rho_clip'], config['vtrace_c_clip'])
+            value_advantages = advantages
+            if critic_targets == 'lambda':
+                value_advantages = compute_puff_advantage(self.values, self.rewards,
+                    self.terminals, torch.ones_like(self.ratio), torch.zeros_like(advantages),
+                    critic_gamma, config['gae_lambda'], 1.0, 1.0)
 
             # Prioritize experience by advantage magnitude
             if acting is None:
@@ -398,7 +416,7 @@ class PuffeRL:
             mb_truncations = self.truncations[idx]
             mb_ratio = self.ratio[idx]
             mb_values = self.values[idx]
-            mb_returns = advantages[idx] + mb_values
+            mb_returns = value_advantages[idx] + mb_values
             mb_advantages = advantages[idx]
 
             profile('train_forward', epoch)
@@ -448,13 +466,14 @@ class PuffeRL:
             # catan-puffer patch: a policy whose training forward returns
             # value-head outputs other than a scalar (e.g. win/draw/loss
             # logits) defines value_loss(outputs, returns, **batch) ->
-            # (value, loss). batch: the minibatch's segment indices (idx) and
-            # the full values and advantages buffers, for targets that come
-            # from other segments (e.g. other seats of the same game).
+            # (value, loss). batch: the minibatch's segment indices (idx), the
+            # full values buffer and the critic's advantages (critic_targets),
+            # for targets that come from other segments (e.g. other seats of
+            # the same game).
             value_loss_fn = getattr(self.uncompiled_policy, 'value_loss', None)
             if value_loss_fn is not None:
                 newvalue, v_loss = value_loss_fn(newvalue, mb_returns.reshape(-1),
-                    idx=idx, values=self.values, advantages=advantages)
+                    idx=idx, values=self.values, advantages=value_advantages)
                 newvalue = newvalue.view(mb_returns.shape)
             else:
                 newvalue = newvalue.view(mb_returns.shape)
@@ -495,7 +514,7 @@ class PuffeRL:
             self.scheduler.step()
 
         y_pred = self.values.flatten()
-        y_true = advantages.flatten() + self.values.flatten()
+        y_true = value_advantages.flatten() + self.values.flatten()
         var_y = y_true.var()
         explained_var = torch.nan if var_y == 0 else (1 - (y_true - y_pred).var() / var_y).item()
         losses['explained_variance'] = explained_var
