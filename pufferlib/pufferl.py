@@ -423,10 +423,16 @@ class PuffeRL:
             if not config['use_rnn']:
                 mb_obs = mb_obs.reshape(-1, *self.vecenv.single_observation_space.shape)
 
+            # catanrl-v2 patch: the minibatch's segment indices and terminals,
+            # so a recurrent policy that keeps its own rollout state (one per
+            # row, carried across epochs) can start each segment from that
+            # state and reset it where a step begins a new game.
             state = dict(
                 action=mb_actions,
                 lstm_h=None,
                 lstm_c=None,
+                idx=idx,
+                terminals=mb_terminals,
             )
 
             logits, newvalue = self.policy(mb_obs, state)
