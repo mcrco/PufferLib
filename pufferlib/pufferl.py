@@ -436,6 +436,7 @@ class PuffeRL:
             )
 
             logits, newvalue = self.policy(mb_obs, state)
+            outputs = newvalue  # the forward's second output as returned (the value-loss hook may replace newvalue)
             actions, newlogprob, entropy = pufferlib.pytorch.sample_logits(logits, action=mb_actions)
 
             profile('train_misc', epoch)
@@ -490,7 +491,19 @@ class PuffeRL:
 
             entropy_loss = masked_mean(entropy.view(mb_logprobs.shape), mb_acting)
 
+            # catanrl-v2 patch: a policy that defines aux_loss(outputs) -> None or
+            # (loss, {name: tensor}) adds an auxiliary loss, weighted by the policy
+            # itself, to the objective; its terms are logged under losses/<name>.
+            # None leaves the loss as it is.
+            aux_loss_fn = getattr(self.uncompiled_policy, 'aux_loss', None)
+            aux = aux_loss_fn(outputs) if aux_loss_fn is not None else None
+
             loss = pg_loss + config['vf_coef']*v_loss - config['ent_coef']*entropy_loss
+            if aux is not None:
+                aux_loss, aux_terms = aux
+                loss = loss + aux_loss
+                for key, value in aux_terms.items():
+                    losses[key] += value.item() / self.total_minibatches
             self.amp_context.__enter__() # TODO: AMP needs some debugging
 
             # This breaks vloss clipping?
