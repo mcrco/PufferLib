@@ -521,11 +521,9 @@ class PuffeRL:
 
             # Learn on accumulated minibatches
             profile('learn', epoch)
-            loss.backward()
+            self.backward(loss)
             if (mb + 1) % self.accumulate_minibatches == 0:
-                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), config['max_grad_norm'])
-                self.optimizer.step()
-                self.optimizer.zero_grad()
+                self.optimizer_step()
 
         # Reprioritize experience
         profile('train_misc', epoch)
@@ -556,6 +554,17 @@ class PuffeRL:
             self.msg = f'Checkpoint saved at update {self.epoch}'
 
         return logs
+
+    # catanrl-v2 patch: each micro-batch's backward and the optimizer step at the end of an
+    # accumulation, as methods, so a subclass can scale the loss and unscale the gradients (a
+    # float16 GradScaler) without copying train(). These are the inline code they replace.
+    def backward(self, loss):
+        loss.backward()
+
+    def optimizer_step(self):
+        torch.nn.utils.clip_grad_norm_(self.policy.parameters(), self.config['max_grad_norm'])
+        self.optimizer.step()
+        self.optimizer.zero_grad()
 
     def mean_and_log(self):
         config = self.config
