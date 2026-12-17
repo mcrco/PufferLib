@@ -377,6 +377,7 @@ class PuffeRL:
         critic_gamma = config.get('critic_gamma')
         critic_gamma = config['gamma'] if critic_gamma is None else float(critic_gamma)
 
+        logged = []
         for mb in range(self.total_minibatches):
             profile('train_misc', epoch)
             self.amp_context.__enter__()
@@ -511,13 +512,10 @@ class PuffeRL:
 
             # Logging
             profile('train_misc', epoch)
-            losses['policy_loss'] += pg_loss.item() / self.total_minibatches
-            losses['value_loss'] += v_loss.item() / self.total_minibatches
-            losses['entropy'] += entropy_loss.item() / self.total_minibatches
-            losses['old_approx_kl'] += old_approx_kl.item() / self.total_minibatches
-            losses['approx_kl'] += approx_kl.item() / self.total_minibatches
-            losses['clipfrac'] += clipfrac.item() / self.total_minibatches
-            losses['importance'] += masked_mean(ratio, mb_acting).item() / self.total_minibatches
+            # catanrl-v2 patch: the terms stay on the device until the update is over (an item()
+            # per term drained the device's queue seven times a minibatch); the sums are the same.
+            logged.append(torch.stack([term.detach().float() for term in (pg_loss, v_loss, entropy_loss,
+                old_approx_kl, approx_kl, clipfrac, masked_mean(ratio, mb_acting))]))
 
             # Learn on accumulated minibatches
             profile('learn', epoch)
@@ -527,6 +525,10 @@ class PuffeRL:
 
         # Reprioritize experience
         profile('train_misc', epoch)
+        names = ('policy_loss', 'value_loss', 'entropy', 'old_approx_kl', 'approx_kl', 'clipfrac', 'importance')
+        for row in torch.stack(logged).tolist() if logged else []:
+            for name, value in zip(names, row):
+                losses[name] += value / self.total_minibatches
         if config['anneal_lr']:
             self.scheduler.step()
 
